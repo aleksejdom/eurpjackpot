@@ -62,7 +62,7 @@ Der Reiter „Meine Spiele“ speichert nach Bestätigung Tippfelder, Kaufdatum,
 
 ## Datenquelle
 
-Öffentliches Eurojackpot-JSON-Archiv von https://github.com/protomultix/eurojackpot-api auf Grundlage des LOTTO-Bayern-Archivs, standardmäßig ab 25.03.2022. Import bei erstem Abruf und erneuter Abruf nach dem konfigurierten Intervall; kein Hintergrund-Cronjob.
+Öffentliches Eurojackpot-JSON-Archiv von https://github.com/protomultix/eurojackpot-api auf Grundlage des LOTTO-Bayern-Archivs, standardmäßig ab 25.03.2022. Import bei erstem Abruf und erneuter Abruf nach dem konfigurierten Intervall, dazu geplant über GitHub Actions.
 
 ## API
 
@@ -276,27 +276,20 @@ Der frühere Workflow konnte `synced:true` melden, obwohl eine alte Datei
 erneut importiert wurde. Nun werden der **letzte Ziehungstag**, der zu
 erwartende Ziehungstag und der Quellenstand getrennt geprüft.
 
-- Primärquelle: protomultix / LOTTO-Bayern-Archiv
-- Sekundärquelle: [Lottochaos Eurojackpot Open Data](https://lottochaos.com/de/open-data/)
-  (CSV `https://lottochaos.com/data/ej.csv`, Lizenz CC BY 4.0,
-  Quellenangabe „Lottochaos.com“). Die CSV ist nach `date,weekday,n1..n5,b1..b2`
-  aufgebaut; die Anwendung importiert ab dem Eurojackpot-Regelstand
-  25.03.2022.
-- Ist die Primärquelle nicht erreichbar oder älter als die **fällige**
-  Dienstags-/Freitagsziehung, wird automatisch die CSV-Quelle verwendet.
-- Ein erfolgreicher Download allein reicht **nicht**: Liegt die neueste
-  Ziehung noch vor dem erwarteten Termin, meldet die API einen Fehler.
-  Vor 23:00 Uhr lokaler Berliner Zeit ist die Ziehung desselben Abends
-  noch nicht als überfällig einzustufen.
-- Ein altes Backup kann keine neueren, schon gespeicherten Ziehungen
-  überschreiben.
-- Das Dashboard zeigt den **letzten echten Ziehungstag**, die verwendete
-  Quelle und bei Verzögerung einen auffälligen Warnhinweis statt lediglich
-  ein neues Synchronisierungsdatum.
-- Ein Klick auf **Aktualisieren** erzwingt auch außerhalb des regulären
-  Intervalls einen neuen Quellenauswahlversuch. Im Hintergrund synchronisieren
-  GitHub Actions dienstags/freitags mehrfach sowie am Folgemorgen.
+- Primärquelle: protomultix (Kopie des LOTTO-Bayern-Archivs)
+- Fehlt dort die fällige Ziehung, liest die App direkt das
+  **Originalarchiv von LOTTO Bayern** (ZIP). Widersprechen sich beide bei
+  einer gemeinsamen Ziehung, wird das Originalarchiv nicht übernommen.
+  Die frühere Quelle Lottochaos bietet keine Downloads mehr an (HTTP 403).
+- Fällig ist eine Ziehung ab 23:00 Uhr Berliner Zeit. Ist sie noch nicht
+  veröffentlicht, gilt sie bis zu 24 Stunden als **ausstehend**
+  (`pending: true`, HTTP 200). Erst danach meldet die API einen Fehler
+  (HTTP 502) und der GitHub-Workflow wird rot.
+- Der Workflow fragt bei ausstehender Ziehung alle 5 Minuten nach, bis zu
+  8-mal pro Lauf. Er startet um 23:17 Uhr sowie nachts, morgens und mittags
+  danach und kontrolliert donnerstags und sonntags, ob etwas fehlt.
+- Ältere Quellen überschreiben keine neueren gespeicherten Ziehungen.
+- Das Dashboard zeigt sofort die gespeicherten Ziehungen und sucht neue im
+  Hintergrund. **Aktualisieren** erzwingt einen neuen Abruf.
 
-Hinweis: Die Backupquelle veröffentlicht Zahlen nach eigenen Angaben kurz
-nach der Ziehung, ist aber keine amtliche Lotto-Prüfstelle. Bitte
-maßgebliche Gewinne anhand der offiziellen Lotto-Veranstalter prüfen.
+Maßgeblich sind die Angaben der offiziellen Lotto-Veranstalter.

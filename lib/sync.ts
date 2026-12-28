@@ -1,63 +1,87 @@
 import "server-only";
-import {getMeta,getLatestDrawDate,saveDraws,type Draw} from "./db";
+import {getMeta,getLatestDrawDate,saveDraws} from "./db";
 import {
- PRIMARY_DRAW_SOURCE,BACKUP_DRAW_SOURCE,parsePrimaryDraws,parseBackupCsv,
- chooseFreshest,expectedLatestDrawDate,type DrawRecord
+ PRIMARY_DRAW_SOURCE,OFFICIAL_ARCHIVE_URL,parsePrimaryDraws,
+ chooseFreshest,sourcesAgree,expectedLatestDrawDate,drawStatus,type DrawRecord
 } from "./draw-sources";
+import {readZipText,parseOfficialArchive} from "./official-archive";
 
-export type SyncResult={synced:boolean;updated?:number;source?:string;latestDate?:string;expectedDate?:string;error?:string};
-let pending:Promise<SyncResult>|null=null;
+export type SyncResult={
+ synced:boolean;
+ /** The due draw is not published yet, but still within the normal delay. */
+ pending?:boolean;
+ updated?:number;source?:string;latestDate?:string;expectedDate?:string;
+ notes?:string;error?:string;
+};
+const RETRY_PAUSE_MS=5*60000;
+let running:Promise<SyncResult>|null=null;
+let lastAttempt=0;
 
 async function download(url:string):Promise<Response>{
- const response=await fetch(url,{cache:"no-store",signal:AbortSignal.timeout(18000),headers:{Accept:"application/json,text/csv;q=0.9"}});
+ const response=await fetch(url,{cache:"no-store",signal:AbortSignal.timeout(18000)});
  if(!response.ok)throw Error("HTTP "+response.status);
  return response;
 }
 async function loadPrimary():Promise<DrawRecord[]>{
- const response=await download(process.env.EUROJACKPOT_SOURCE_URL||PRIMARY_DRAW_SOURCE);
- return parsePrimaryDraws(await response.json());
+ return parsePrimaryDraws(await (await download(process.env.EUROJACKPOT_SOURCE_URL||PRIMARY_DRAW_SOURCE)).json());
 }
-async function loadBackup():Promise<DrawRecord[]>{
- const response=await download(process.env.EUROJACKPOT_BACKUP_URL||BACKUP_DRAW_SOURCE);
- return parseBackupCsv(await response.text());
+async function loadOfficial():Promise<DrawRecord[]>{
+ const response=await download(process.env.EUROJACKPOT_ARCHIVE_URL||OFFICIAL_ARCHIVE_URL);
+ return parseOfficialArchive(readZipText(Buffer.from(await response.arrayBuffer())));
+}
+const message=(error:unknown)=>error instanceof Error?error.message:String(error);
+
+/** Whether a page view should trigger a sync (cheap: database reads only). */
+export async function isSyncDue():Promise<boolean>{
+ if(Date.now()-lastAttempt<RETRY_PAUSE_MS)return false;
+ const [latest,previous]=await Promise.all([getLatestDrawDate(),getMeta("last_sync")]);
+ if(!latest||latest<expectedLatestDrawDate(new Date())||!previous)return true;
+ const hours=Math.max(1,Number(process.env.SYNC_INTERVAL_HOURS||6)||6);
+ return Date.now()-new Date(previous).getTime()>=hours*3600000;
 }
 
-export async function syncIfNeeded(force=false):Promise<SyncResult>{
- if(pending)return pending;
- const expectedDate=expectedLatestDrawDate(new Date());
- const lastKnown=await getLatestDrawDate();
- const previous=await getMeta("last_sync");
- const hours=Math.max(1,Number(process.env.SYNC_INTERVAL_HOURS||6)||6);
- const upToDate=!!lastKnown&&lastKnown>=expectedDate;
- if(!force&&upToDate&&previous&&Date.now()-new Date(previous).getTime()<hours*3600000){
-  return {synced:false,latestDate:lastKnown,expectedDate};
+async function run():Promise<SyncResult>{
+ const now=new Date(),expectedDate=expectedLatestDrawDate(now);
+ let lastKnown:string|null=null;
+ try{
+  lastKnown=await getLatestDrawDate();
+  const sources:Array<{source:string;draws:DrawRecord[]}>=[],failures:string[]=[];
+  try{sources.push({source:"LOTTO Bayern / protomultix",draws:await loadPrimary()});}
+  catch(error){failures.push("Primärquelle: "+message(error));}
+  // The primary source is a copy that lags behind; ask the original archive
+  // whenever the due draw is missing there.
+  if(!sources.length||sources[0].draws[0].date<expectedDate){
+   try{
+    const draws=await loadOfficial();
+    if(sources.length&&!sourcesAgree(sources[0].draws,draws))throw Error("widerspricht der Primärquelle");
+    sources.push({source:"LOTTO Bayern (Originalarchiv)",draws});
+   }catch(error){failures.push("Originalarchiv: "+message(error));}
+  }
+  const notes=failures.length?failures.join("; "):undefined;
+  if(!sources.length){
+   // A short outage is harmless while no stored draw is overdue.
+   const known=drawStatus(lastKnown,now);
+   if(known==="overdue")throw Error(notes);
+   return {synced:false,pending:known==="pending",latestDate:lastKnown!,expectedDate,notes};
+  }
+  const best=chooseFreshest(sources);
+  // Prevent an outdated source from replacing newer database results.
+  const outdated=!!lastKnown&&best.latestDate<lastKnown;
+  const latestDate=outdated?lastKnown!:best.latestDate;
+  const updated=outdated?0:await saveDraws(best.draws,now.toISOString(),best.source);
+  const status=drawStatus(latestDate,now);
+  if(status==="overdue")
+   throw Error("Ziehung überfällig: aktuellster Stand "+latestDate+", erwartet "+expectedDate+(notes?". "+notes:""));
+  return {synced:!outdated,pending:status==="pending",updated,source:best.source,latestDate,expectedDate,notes};
+ }catch(error){
+  return {synced:false,latestDate:lastKnown||undefined,expectedDate,error:message(error)};
  }
- pending=(async()=>{
-  try{
-   const sources:Array<{source:string;draws:DrawRecord[]}>=[],failures:string[]=[];
-   try{sources.push({source:"LOTTO Bayern / protomultix",draws:await loadPrimary()});}
-   catch(error){failures.push("Primärquelle: "+(error instanceof Error?error.message:String(error)));}
-   // Use the backup whenever the primary source is late, unavailable, or
-   // cannot provide the draw that should already have been published.
-   if(!sources.length||sources[0].draws[0].date<expectedDate){
-    try{sources.push({source:"Lottochaos.com (CC BY 4.0)",draws:await loadBackup()});}
-    catch(error){failures.push("Backupquelle: "+(error instanceof Error?error.message:String(error)));}
-   }
-   if(!sources.length)throw Error(failures.join("; "));
-   const best=chooseFreshest(sources);
-   // Prevent an outdated source from replacing newer database results.
-   if(lastKnown&&best.latestDate<lastKnown)
-    throw Error("Quellen sind älter als gespeicherte Ziehungen (Archiv: "+best.latestDate+", Datenbank: "+lastKnown+")");
-   // If both sources are stale, report an actionable error instead of
-   // marking the stale import as a successful new update.
-   if(best.latestDate<expectedDate)
-    throw Error("Ziehung "+expectedDate+" fehlt in allen Quellen (aktuellster Stand: "+best.latestDate+"). "+
-      (failures.length?failures.join("; "):""));
-   const count=await saveDraws(best.draws as Draw[],new Date().toISOString(),best.source);
-   return {synced:true,updated:count,source:best.source,latestDate:best.latestDate,expectedDate};
-  }catch(error){
-   return {synced:false,latestDate:lastKnown||undefined,expectedDate,error:error instanceof Error?error.message:String(error)};
-  }finally{pending=null;}
- })();
- return pending;
+}
+
+export function syncDraws():Promise<SyncResult>{
+ if(!running){
+  lastAttempt=Date.now();
+  running=run().finally(()=>{running=null;});
+ }
+ return running;
 }

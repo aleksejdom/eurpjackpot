@@ -1,21 +1,31 @@
 name: Eurojackpot results sync
 on:
   schedule:
-    # GitHub cron uses UTC; retry on Tuesday/Friday evenings and next mornings.
-    - cron: '30 20,21,22,23 * * 2,5'
-    - cron: '15 7 * * 3,6'
+    # Draws are due at 23:00 Berlin time on Tuesday and Friday.
+    - cron: '17 23 * * 2,5'
+      timezone: Europe/Berlin
+    - cron: '17 1,7,13 * * 3,6'
+      timezone: Europe/Berlin
+    # Check after the 24-hour grace period: fails if a draw is really missing.
+    - cron: '17 9 * * 4,0'
+      timezone: Europe/Berlin
   workflow_dispatch:
 permissions:
   contents: read
   id-token: write
+concurrency:
+  group: eurojackpot-sync
+  cancel-in-progress: false
 jobs:
   update-results:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 55
     steps:
       - name: Synchronize Eurojackpot results with GitHub OIDC
         env:
           APP_URL: https://euro.ad-d.info
+          ATTEMPTS: 8
+          PAUSE_SECONDS: 300
         shell: bash
         run: |
           set -euo pipefail
@@ -24,20 +34,30 @@ jobs:
             exit 1
           fi
           AUDIENCE="${APP_URL%/}/api/cron/sync"
-          OIDC_JSON="$(curl --fail --silent --show-error --max-time 15 \
-            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}")"
-          ID_TOKEN="$(jq -er '.value' <<< "${OIDC_JSON}")"
-          if [ -z "${ID_TOKEN}" ]; then
-            echo "::error::No GitHub OIDC token was returned"
-            exit 1
-          fi
-          echo "::add-mask::${ID_TOKEN}"
-          echo "Requesting synchronization using signed GitHub workflow identity..."
-          curl --fail-with-body --show-error --silent \
-            --max-time 90 \
-            --retry 2 \
-            --retry-delay 10 \
-            -H "Authorization: Bearer ${ID_TOKEN}" \
-            -H "Accept: application/json" \
-            "${AUDIENCE}"
+          BODY="$(mktemp)"
+          for ((i = 1; i <= ATTEMPTS; i++)); do
+            # The identity token is short-lived, so request a new one each time.
+            ID_TOKEN="$(curl --fail --silent --show-error --max-time 15 --retry 2 \
+              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -er '.value')"
+            echo "::add-mask::${ID_TOKEN}"
+            if ! curl --fail-with-body --show-error --silent \
+              --max-time 90 --retry 2 --retry-delay 10 --output "${BODY}" \
+              -H "Authorization: Bearer ${ID_TOKEN}" \
+              -H "Accept: application/json" \
+              "${AUDIENCE}"; then
+              cat "${BODY}"; echo
+              echo "::error::Synchronisierung fehlgeschlagen, siehe Antwort oben."
+              exit 1
+            fi
+            cat "${BODY}"; echo
+            if [ "$(jq -r '.draws.pending // false' "${BODY}")" != "true" ]; then
+              echo "Ziehungsdaten sind aktuell."
+              exit 0
+            fi
+            if [ "$i" -lt "$ATTEMPTS" ]; then
+              echo "Ziehung noch nicht veröffentlicht (Versuch $i/$ATTEMPTS), neuer Versuch in ${PAUSE_SECONDS}s."
+              sleep "${PAUSE_SECONDS}"
+            fi
+          done
+          echo "::notice::Ziehung noch nicht veröffentlicht. Der nächste geplante Lauf versucht es erneut."

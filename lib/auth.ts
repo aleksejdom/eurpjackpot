@@ -1,15 +1,10 @@
 import "server-only";
 import { betterAuth } from "better-auth";
-import { Pool } from "pg";
+import { getPool } from "./pool";
 import { getMigrations } from "better-auth/db/migration";
 import {sendPasswordResetMail} from "./password-reset-mail";
-const database = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: 5,
-  connectionTimeoutMillis: 10000
-});
 export const auth = betterAuth({
-  database,
+  database: getPool(),
   emailAndPassword: {
     enabled: true,
     disableSignUp: process.env.BETTER_AUTH_ENABLE_SIGNUP !== "true",

@@ -1,7 +1,7 @@
 import {NextResponse} from "next/server";
 import {timingSafeEqual} from "node:crypto";
 import {verifyGithubSyncToken} from "@/lib/github-oidc";
-import {syncIfNeeded} from "@/lib/sync";
+import {syncDraws} from "@/lib/sync";
 import {syncPrizeQuotas} from "@/lib/prizes";
 export const runtime="nodejs";
 export const dynamic="force-dynamic";
@@ -19,11 +19,12 @@ export async function GET(request:Request){
  );
  if(!authenticated)return NextResponse.json({error:"Nicht autorisiert: gültiges GitHub OIDC-Token oder konfigurierte Cron-Berechtigung erforderlich"},{status:401});
  try{
-  const draws=await syncIfNeeded(true);
+  const draws=await syncDraws();
   if(draws.error){
    console.error("Eurojackpot synchronization failed:",draws.error);
    return NextResponse.json({error:"Ziehungsdaten konnten nicht aktualisiert werden",details:draws.error,draws},{status:502,headers:{"Cache-Control":"no-store"}});
   }
+  // draws.pending=true: not published yet, the workflow asks again later.
   // Quotas are optional: no trusted quota URL means no failure for main draws.
   const prizes=await syncPrizeQuotas();
   return NextResponse.json({draws,prizes,completedAt:new Date().toISOString()},{headers:{"Cache-Control":"no-store"}});
