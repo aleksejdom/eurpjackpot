@@ -1,12 +1,14 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import MyGames from "./my-games";
-import RandomGenerator from "./random-generator";
+import dynamic from "next/dynamic";
 import LogoutButton from "./logout-button";
 import { BookOpen, Ticket, Dices } from "lucide-react";
 import { CalendarDays, ChevronLeft, ChevronRight, Database, RefreshCcw, Search, Trophy, Clock3, ChartNoAxesColumn } from "lucide-react";
+const tabLoading=()=><div className="empty">Wird geladen …</div>;
+const MyGames=dynamic(()=>import("./my-games"),{loading:tabLoading});
+const RandomGenerator=dynamic(()=>import("./random-generator"),{loading:tabLoading});
 type Draw={date:string;date_de:string;main_numbers:number[];euro_numbers:number[]};
-type ResponseData={draws:Draw[];lastSync:string|null;syncError:string|null;source?:string;latestDate?:string|null;expectedDate?:string;stale?:boolean};
+type ResponseData={draws:Draw[];lastSync:string|null;syncError:string|null;source?:string;latestDate?:string|null;expectedDate?:string;stale?:boolean;pending?:boolean;needsSync?:boolean};
 const format=(d:string)=>new Intl.DateTimeFormat("de-DE",{weekday:"long",day:"2-digit",month:"long",year:"numeric",timeZone:"UTC"}).format(new Date(d+"T12:00:00Z"));
 const ordered=(a:number[])=>[...a].sort((x,y)=>x-y);
 function Balls({draw}:{draw:Draw}){return <div className="balls"><div className="ball-group">{ordered(draw.main_numbers).map(n=><span key={n} className="ball">{n}</span>)}</div><span className="plus">+</span><div className="ball-group">{ordered(draw.euro_numbers).map(n=><span key={n} className="ball euro">{n}</span>)}</div></div>;}
@@ -18,7 +20,23 @@ export default function Dashboard(){
  const [page,setPage]=useState(0);const pageSize=12;
  async function load(force=false){
    force?setRefreshing(true):setLoading(true);
-   try{const r=await fetch("/api/draws"+(force?"?refresh=1":""),{cache:"no-store"});const json=await r.json();setData(json);if(!r.ok)throw new Error(json.syncError||"Abruf fehlgeschlagen");}
+   try{
+    const request=async(query:string):Promise<ResponseData>=>{
+     const r=await fetch("/api/draws"+query,{cache:"no-store"});
+     if(r.status===401){window.location.assign("/login");throw new Error("Sitzung abgelaufen");}
+     const json=await r.json();
+     if(!r.ok)throw new Error(json.syncError||"Abruf fehlgeschlagen");
+     return json;
+    };
+    const first=await request(force?"?refresh=1":"");
+    setData(first);
+    if(first.needsSync){
+     // Show stored draws immediately, look for new ones in the background.
+     if(first.draws.length)setLoading(false);
+     setRefreshing(true);
+     setData(await request("?sync=1"));
+    }
+   }
    catch(e){setData(old=>({...old,syncError:e instanceof Error?e.message:String(e)}));}
    finally{setLoading(false);setRefreshing(false);}
  }
@@ -51,7 +69,8 @@ export default function Dashboard(){
   {tab==="games"?<MyGames draws={data.draws}/>:tab==="random"?<RandomGenerator draws={data.draws}/>:<>
   <section className="intro"><div className="eyebrow">ZAHLEN. DATEN. ZIEHUNGEN.</div><h1>Jede Ziehung.<br/><span>Ein Blick zurück.</span></h1><p>Durchsuche die Eurojackpot-Gewinnzahlen nach Datum und entdecke die gesamte verfügbare Historie.</p></section>
   <section className="stats"><div className="stat"><div className="stat-top"><span>Erfasste Ziehungen</span><Database size={18}/></div><strong>{data.draws.length.toLocaleString("de-DE")}</strong><small>In der PostgreSQL-Datenbank</small></div><div className="stat"><div className="stat-top"><span>Letzte Ziehung</span><CalendarDays size={18}/></div><strong>{newest?.date_de||"—"}</strong><small>{newest?format(newest.date).split(",")[0]:"Noch keine Daten"}</small></div><div className="stat"><div className="stat-top"><span>Letzte Ziehung</span><Clock3 size={18}/></div><strong>{data.latestDate?data.latestDate.split("-").reverse().join("."):newest?.date_de||"—"}</strong><small>{data.stale?"Ergebnisse noch nicht aktuell":data.lastSync?"Aktualisiert · "+(data.source||"Archiv"):"Noch nicht synchronisiert"}</small></div></section>
-  {(data.syncError||data.stale)&&<div className="warning" role="status">⚠ Ziehungsdaten nicht aktuell. {data.expectedDate?"Erwartet: "+data.expectedDate.split("-").reverse().join(".")+". ":""}{data.syncError||"Die jüngste Ziehung fehlt noch."} {data.draws.length?"Vorhandene ältere Ziehungen bleiben sichtbar.":"Bitte Quelle und PostgreSQL-Verbindung prüfen."}</div>}
+  {data.pending&&!data.syncError&&<div className="notice" role="status">Die Ziehung vom {data.expectedDate?.split("-").reverse().join(".")} ist noch nicht veröffentlicht. Sie wird automatisch nachgeladen.</div>}
+  {(data.syncError||(data.stale&&!data.pending&&!loading&&!refreshing))&&<div className="warning" role="status">⚠ Ziehungsdaten nicht aktuell. {data.expectedDate?"Erwartet: "+data.expectedDate.split("-").reverse().join(".")+". ":""}{data.syncError||"Die jüngste Ziehung fehlt noch."} {data.draws.length?"Vorhandene ältere Ziehungen bleiben sichtbar.":"Bitte Quelle und PostgreSQL-Verbindung prüfen."}</div>}
   {newest&&<section className="featured"><div className="sectionline"><span className="featured-badge"><span className="live-dot"/> NEUESTE ZIEHUNG</span><span>{format(newest.date)}</span></div><div className="feature-body"><div><h2>Aktuelle Gewinnzahlen</h2><p>5 Gewinnzahlen und 2 Eurozahlen</p></div><Balls draw={newest}/></div></section>}
   <section className="history"><div className="history-heading"><div><span className="eyebrow">ALLE ERGEBNISSE</span><h2>Ziehungshistorie</h2><p>Wähle ein Datum oder durchsuche die vorhandenen Ziehungen.</p></div><div className="count"><ChartNoAxesColumn size={15}/>{filtered.length} Ergebnisse</div></div>
   <div className="filters"><label className="filter"><span><CalendarDays size={15}/> Datum</span><input aria-label="Ziehungsdatum" type="date" value={selectedDate} max={new Date().toISOString().slice(0,10)} onChange={e=>{setSelectedDate(e.target.value);setPage(0);}}/></label><label className="filter"><span>Jahr</span><select aria-label="Jahr auswählen" value={year} onChange={e=>{setYear(e.target.value);setPage(0);}}><option value="all">Alle Jahre</option>{years.map(y=><option key={y} value={y}>{y}</option>)}</select></label><label className="filter search"><span><Search size={15}/> Suche</span><input aria-label="Nach Datum suchen" placeholder="z. B. 17.11.2026" value={search} onChange={e=>{setSearch(e.target.value);setPage(0);}}/></label><button className="reset" onClick={reset}>Filter zurücksetzen</button></div>

@@ -1,21 +1,9 @@
 import "server-only";
-import { Pool } from "pg";
+import { getPool } from "./pool";
+import type { DrawRecord } from "./draw-sources";
 export type Draw = { date: string; date_de: string; main_numbers: number[]; euro_numbers: number[] };
 type DBRow = { date: string; main_numbers: number[]; euro_numbers: number[] };
-let pool: Pool | undefined;
 let init: Promise<void> | undefined;
-function getPool(): Pool {
-  if (!pool) {
-    if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL ist nicht konfiguriert");
-    pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      max: 5,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
-    });
-  }
-  return pool;
-}
 async function ready() {
   if (!init) {
     init = (async () => {
@@ -56,33 +44,30 @@ export async function getMeta(key: string): Promise<string | null> {
   const result = await getPool().query<{value:string}>("SELECT value FROM eurojackpot_meta WHERE key = $1", [key]);
   return result.rows[0]?.value ?? null;
 }
-export async function saveDraws(draws: Draw[], timestamp: string, source="LOTTO Bayern / protomultix"): Promise<number> {
+/** Store all draws in one statement; returns how many rows were new or changed. */
+export async function saveDraws(draws: DrawRecord[], timestamp: string, source: string): Promise<number> {
   await ready();
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
-    for (const d of draws) {
-      await client.query(
-        `INSERT INTO eurojackpot_draws (date, main_numbers, euro_numbers, source)
-         VALUES ($1::date, $2::integer[], $3::integer[], $4)
-         ON CONFLICT (date) DO UPDATE SET
-         main_numbers=EXCLUDED.main_numbers,
-         euro_numbers=EXCLUDED.euro_numbers,
-         source=EXCLUDED.source,
-         updated_at=now()`,
-        [d.date, d.main_numbers, d.euro_numbers, source]
-      );
-    }
-    await client.query(
-      `INSERT INTO eurojackpot_meta (key,value) VALUES ('last_sync',$1)
-       ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [timestamp]
+    const result = await client.query(
+      `INSERT INTO eurojackpot_draws AS old (date, main_numbers, euro_numbers, source)
+       SELECT date, main_numbers, euro_numbers, $2
+       FROM jsonb_to_recordset($1::jsonb) AS x(date DATE, main_numbers INTEGER[], euro_numbers INTEGER[])
+       ON CONFLICT (date) DO UPDATE SET
+       main_numbers=EXCLUDED.main_numbers,
+       euro_numbers=EXCLUDED.euro_numbers,
+       source=EXCLUDED.source,
+       updated_at=now()
+       WHERE (old.main_numbers, old.euro_numbers) IS DISTINCT FROM (EXCLUDED.main_numbers, EXCLUDED.euro_numbers)`,
+      [JSON.stringify(draws), source]
     );
     await client.query(
-      "INSERT INTO eurojackpot_meta (key,value) VALUES ('last_source',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
-      [source]
+      `INSERT INTO eurojackpot_meta (key,value) VALUES ('last_sync',$1),('last_source',$2)
+       ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [timestamp, source]
     );
     await client.query("COMMIT");
-    return draws.length;
+    return result.rowCount ?? 0;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

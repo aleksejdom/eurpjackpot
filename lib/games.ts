@@ -1,15 +1,8 @@
 import "server-only";
-import { Pool, type PoolClient } from "pg";
+import type { PoolClient } from "pg";
+import { getPool as database } from "./pool";
 
-let pool: Pool | undefined;
 let initialized: Promise<void> | undefined;
-function database() {
-  if (!pool) {
-    if(!process.env.DATABASE_URL) throw new Error("DATABASE_URL nicht konfiguriert");
-    pool = new Pool({connectionString:process.env.DATABASE_URL,max:5,connectionTimeoutMillis:10000});
-  }
-  return pool;
-}
 async function ready() {
   if(!initialized) initialized=(async()=>{
     await database().query(`

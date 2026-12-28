@@ -1,5 +1,5 @@
 import "server-only";
-import {Pool} from "pg";
+import {getPool as db} from "./pool";
 
 export const PRIZE_CLASSES:Record<string,number>={
   "5+2":1,"5+1":2,"5+0":3,"4+2":4,"4+1":5,"3+2":6,
@@ -9,8 +9,7 @@ export function classify(main:number,euro:number):number|null{
  return PRIZE_CLASSES[`${main}+${euro}`]??null;
 }
 export type PayoutRow={date:string;classes:Record<string,number>};
-let pool:Pool|undefined, setup:Promise<void>|undefined;
-const db=()=>pool??(pool=new Pool({connectionString:process.env.DATABASE_URL,max:3,connectionTimeoutMillis:10000}));
+let setup:Promise<void>|undefined;
 async function ready(){
  if(!setup)setup=db().query(`CREATE TABLE IF NOT EXISTS eurojackpot_prize_quotas (
     date DATE NOT NULL,

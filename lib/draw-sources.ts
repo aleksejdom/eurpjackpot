@@ -1,7 +1,7 @@
 export type DrawRecord={date:string;main_numbers:number[];euro_numbers:number[]};
 export const PRIMARY_DRAW_SOURCE="https://raw.githubusercontent.com/protomultix/eurojackpot-api/main/public/api/draws.json";
-export const BACKUP_DRAW_SOURCE="https://lottochaos.com/data/ej.csv";
-const MIN_DRAW_DATE="2022-03-25";
+export const OFFICIAL_ARCHIVE_URL="https://www.lotto-bayern.de/static/gamebroker_2/de/download_files/archiv_eurojackpot.zip";
+export const MIN_DRAW_DATE="2022-03-25";
 export function validDraw(value:unknown):value is DrawRecord{
  if(!value||typeof value!=="object")return false;
  const draw=value as Partial<DrawRecord>;
@@ -25,30 +25,11 @@ export function parsePrimaryDraws(payload:unknown):DrawRecord[]{
  }
  return result.sort((a,b)=>b.date.localeCompare(a.date));
 }
-/** CSV format documented at https://lottochaos.com/de/open-data/.
- * We intentionally restrict to the post-2022 5+2 rules supported by the app.
- */
-export function parseBackupCsv(csv:string):DrawRecord[]{
- const rows=csv.replace(/^\uFEFF/,"").trim().split(/\r?\n/);
- const head=rows.shift()?.split(",").map(x=>x.trim().toLowerCase())||[];
- const required=["date","n1","n2","n3","n4","n5","b1","b2"];
- const indexes=required.map(x=>head.indexOf(x));
- if(indexes.some(x=>x<0))throw Error("Unbekanntes Format der Eurojackpot-CSV");
- const seen=new Set<string>(),result:DrawRecord[]=[];
- for(const row of rows){
-  if(!row.trim())continue;
-  const parts=row.split(",");
-  const date=parts[indexes[0]]?.trim();
-  if(!date||date<MIN_DRAW_DATE)continue;
-  const raw=indexes.slice(1).map(i=>parts[i]?.trim()||"");
-  if(raw.some(x=>!/^(?:[1-9]|[1-4]\d|50)$/.test(x)))throw Error("Ungültige Zahlen in CSV: "+date);
-  const numbers=raw.map(Number);
-  const draw={date,main_numbers:numbers.slice(0,5),euro_numbers:numbers.slice(5)};
-  if(!validDraw(draw)||seen.has(date))throw Error("Ungültige oder doppelte CSV-Ziehung: "+date);
-  seen.add(date);result.push(draw);
- }
- if(result.length<100)throw Error("Backup-Ziehungsarchiv ist unvollständig");
- return result.sort((a,b)=>b.date.localeCompare(a.date));
+const numbersKey=(d:DrawRecord)=>[...d.main_numbers].sort((a,b)=>a-b).join()+"+"+[...d.euro_numbers].sort((a,b)=>a-b).join();
+/** Two archives may differ in length, but never in the numbers of a shared draw. */
+export function sourcesAgree(a:DrawRecord[],b:DrawRecord[]):boolean{
+ const known=new Map(a.map(d=>[d.date,numbersKey(d)]));
+ return b.every(d=>!known.has(d.date)||known.get(d.date)===numbersKey(d));
 }
 export function chooseFreshest(
  sources:Array<{source:string;draws:DrawRecord[]}>
@@ -72,4 +53,16 @@ export function expectedLatestDrawDate(now:Date):string{
  if((dow===2||dow===5)&&local.hour<23)candidate.setUTCDate(candidate.getUTCDate()-1);
  while(![2,5].includes(candidate.getUTCDay()))candidate.setUTCDate(candidate.getUTCDate()-1);
  return candidate.toISOString().slice(0,10);
+}
+const GRACE_MS=24*3600000;
+/** "pending": the missing draw is less than 24 h past due (sources publish with
+ * a delay). "overdue": something is actually broken. Judged by the OLDEST
+ * missing draw, so a skipped Tuesday is not hidden by Friday's fresh deadline.
+ */
+export function drawStatus(latest:string|null,now:Date):"current"|"pending"|"overdue"{
+ if(!latest)return "overdue";
+ if(latest>=expectedLatestDrawDate(now))return "current";
+ const missing=new Date(latest+"T22:00:00Z");
+ do missing.setUTCDate(missing.getUTCDate()+1);while(![2,5].includes(missing.getUTCDay()));
+ return now.getTime()-missing.getTime()<GRACE_MS?"pending":"overdue";
 }
